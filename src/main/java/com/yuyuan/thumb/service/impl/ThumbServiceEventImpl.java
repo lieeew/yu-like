@@ -14,27 +14,31 @@ import com.yuyuan.thumb.util.RedisKeyUtil;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.annotation.Primary;
 import org.springframework.data.redis.core.RedisTemplate;
-import org.springframework.pulsar.core.PulsarTemplate;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
 import java.util.List;
 
 /**
+ * Spring Event 版点赞服务，替代原来的 MQ 投递链路。
+ *
  * @author pine
  */
 @Service("thumbService")
+@Primary
 @Slf4j
 @RequiredArgsConstructor
-public class ThumbServiceMQImpl extends ServiceImpl<ThumbMapper, Thumb>
+public class ThumbServiceEventImpl extends ServiceImpl<ThumbMapper, Thumb>
         implements ThumbService {
 
     private final UserService userService;
 
     private final RedisTemplate<String, Object> redisTemplate;
 
-    private final PulsarTemplate<ThumbEvent> pulsarTemplate;
+    private final ApplicationEventPublisher eventPublisher;
 
     @Override
     public Boolean doThumb(DoThumbRequest doThumbRequest, HttpServletRequest request) {
@@ -45,7 +49,6 @@ public class ThumbServiceMQImpl extends ServiceImpl<ThumbMapper, Thumb>
         Long loginUserId = loginUser.getId();
         Long blogId = doThumbRequest.getBlogId();
         String userThumbKey = RedisKeyUtil.getUserThumbKey(loginUserId);
-        // 执行 Lua 脚本，点赞存入 Redis
         long result = redisTemplate.execute(
                 RedisLuaScriptConstant.THUMB_SCRIPT_MQ,
                 List.of(userThumbKey),
@@ -61,11 +64,13 @@ public class ThumbServiceMQImpl extends ServiceImpl<ThumbMapper, Thumb>
                 .type(ThumbEvent.EventType.INCR)
                 .eventTime(LocalDateTime.now())
                 .build();
-        pulsarTemplate.sendAsync("thumb-topic", thumbEvent).exceptionally(ex -> {
+        try {
+            eventPublisher.publishEvent(thumbEvent);
+        } catch (RuntimeException ex) {
             redisTemplate.opsForHash().delete(userThumbKey, blogId.toString(), true);
-            log.error("点赞事件发送失败: userId={}, blogId={}", loginUserId, blogId, ex);
-            return null;
-        });
+            log.error("点赞事件发布失败: userId={}, blogId={}", loginUserId, blogId, ex);
+            throw ex;
+        }
 
         return true;
     }
@@ -79,7 +84,6 @@ public class ThumbServiceMQImpl extends ServiceImpl<ThumbMapper, Thumb>
         Long loginUserId = loginUser.getId();
         Long blogId = doThumbRequest.getBlogId();
         String userThumbKey = RedisKeyUtil.getUserThumbKey(loginUserId);
-        // 执行 Lua 脚本，点赞记录从 Redis 删除
         long result = redisTemplate.execute(
                 RedisLuaScriptConstant.UNTHUMB_SCRIPT_MQ,
                 List.of(userThumbKey),
@@ -88,17 +92,20 @@ public class ThumbServiceMQImpl extends ServiceImpl<ThumbMapper, Thumb>
         if (LuaStatusEnum.FAIL.getValue() == result) {
             throw new RuntimeException("用户未点赞");
         }
+
         ThumbEvent thumbEvent = ThumbEvent.builder()
                 .blogId(blogId)
                 .userId(loginUserId)
                 .type(ThumbEvent.EventType.DECR)
                 .eventTime(LocalDateTime.now())
                 .build();
-        pulsarTemplate.sendAsync("thumb-topic", thumbEvent).exceptionally(ex -> {
+        try {
+            eventPublisher.publishEvent(thumbEvent);
+        } catch (RuntimeException ex) {
             redisTemplate.opsForHash().put(userThumbKey, blogId.toString(), true);
-            log.error("点赞事件发送失败: userId={}, blogId={}", loginUserId, blogId, ex);
-            return null;
-        });
+            log.error("取消点赞事件发布失败: userId={}, blogId={}", loginUserId, blogId, ex);
+            throw ex;
+        }
 
         return true;
     }
@@ -107,9 +114,4 @@ public class ThumbServiceMQImpl extends ServiceImpl<ThumbMapper, Thumb>
     public Boolean hasThumb(Long blogId, Long userId) {
         return redisTemplate.opsForHash().hasKey(RedisKeyUtil.getUserThumbKey(userId), blogId.toString());
     }
-
 }
-
-
-
-

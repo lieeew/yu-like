@@ -8,15 +8,14 @@ spring:
   # DataSource Config
   datasource:
     driver-class-name: com.mysql.cj.jdbc.Driver
-    url: xxx
-    username: xxx
-    password: xxx
+    url: jdbc:mysql://127.0.0.1:3306/thumb_db
+    username: root
+    password: hsphsp
   data:
     # Redis 配置
     redis:
-      database: 0
-      host: xxx
-      password: xxx
+      database: 2
+      host: localhost
       timeout: 5000
       port: 6379
 # mybatis-plus
@@ -43,3 +42,4 @@ management:
         http:
           server:
             requests: 0.5, 0.75, 0.9, 0.95, 0.99
+debug: true

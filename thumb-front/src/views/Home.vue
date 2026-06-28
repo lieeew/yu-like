@@ -2,7 +2,7 @@
   <div class="home-page">
     <div class="container-custom py-8">
       <div class="page-header">
-        <h1 class="page-title">精选博客</h1>
+        <h1 class="page-title">鱼鸢点赞系统</h1>
         <LoginBadge />
       </div>
       

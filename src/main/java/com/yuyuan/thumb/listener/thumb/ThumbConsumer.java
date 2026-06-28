@@ -8,13 +8,13 @@ import com.yuyuan.thumb.model.entity.Thumb;
 import com.yuyuan.thumb.service.ThumbService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.pulsar.client.api.*;
-import org.apache.pulsar.common.schema.SchemaType;
-import org.springframework.pulsar.annotation.PulsarListener;
+import org.springframework.context.event.EventListener;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
@@ -23,58 +23,47 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 @Slf4j
 public class ThumbConsumer {
+    private static final int MAX_BATCH_SIZE = 1000;
 
     private final BlogMapper blogMapper;
     private final ThumbService thumbService;
+    private final TransactionTemplate transactionTemplate;
+    private final Queue<ThumbEvent> eventQueue = new ConcurrentLinkedQueue<>();
 
-    @PulsarListener(topics = "thumb-dlq-topic")
-    public void consumerDlq(Message<ThumbEvent> message) {
-        MessageId messageId = message.getMessageId();
-        log.info("dlq message = {}", messageId);
-        log.info("消息 {} 已入库", messageId);
-        log.info("已通知相关人员 {} 处理消息 {}", "坤哥", messageId);
+    @EventListener
+    public void onThumbEvent(ThumbEvent event) {
+        if (event != null) {
+            eventQueue.offer(event);
+        }
     }
 
-    // 批量处理配置
-    @PulsarListener(
-            subscriptionName = "thumb-subscription",
-            topics = "thumb-topic",
-            schemaType = SchemaType.JSON,
-            batch = true,
-            subscriptionType = SubscriptionType.Shared,
-            // consumerCustomizer = "thumbConsumerConfig",
-            // 引用 NACK 重试策略
-            negativeAckRedeliveryBackoff = "negativeAckRedeliveryBackoff",
-            // 引用 ACK 超时重试策略
-            ackTimeoutRedeliveryBackoff = "ackTimeoutRedeliveryBackoff",
-            // 引用死信队列策略
-            deadLetterPolicy = "deadLetterPolicy"
-    )
-    @Transactional(rollbackFor = Exception.class)
-    public void processBatch(List<Message<ThumbEvent>> messages) {
-        log.info("ThumbConsumer processBatch: {}", messages.size());
-        // for (Message<ThumbEvent> message : messages) {
-        //     log.info("message.getMessageId() = {}", message.getMessageId());
-        // }
-        // if (true) {
-        //     throw new RuntimeException("ThumbConsumer processBatch failed");
-        // }
+    @Scheduled(initialDelay = 1000, fixedDelay = 1000)
+    public void flushEvents() {
+        while (true) {
+            List<ThumbEvent> events = pollBatch();
+            if (events.isEmpty()) {
+                return;
+            }
+            try {
+                transactionTemplate.executeWithoutResult(status -> processBatch(events));
+            } catch (Exception ex) {
+                requeue(events);
+                log.error("ThumbConsumer processBatch failed, batchSize={}", events.size(), ex);
+                return;
+            }
+        }
+    }
+
+    public void processBatch(List<ThumbEvent> events) {
+        log.info("ThumbConsumer processBatch: {}", events.size());
         Map<Long, Long> countMap = new ConcurrentHashMap<>();
         List<Thumb> thumbs = new ArrayList<>();
 
-        // 并行处理消息
         LambdaQueryWrapper<Thumb> wrapper = new LambdaQueryWrapper<>();
         AtomicReference<Boolean> needRemove = new AtomicReference<>(false);
 
-        // 提取事件并过滤无效消息
-        List<ThumbEvent> events = messages.stream()
-                .map(Message::getValue)
-                .filter(Objects::nonNull)
-                .toList();
-
-
-        // 按(userId, blogId)分组，并获取每个分组的最新事件
         Map<Pair<Long, Long>, ThumbEvent> latestEvents = events.stream()
+                .filter(Objects::nonNull)
                 .collect(Collectors.groupingBy(
                         e -> Pair.of(e.getUserId(), e.getBlogId()),
                         Collectors.collectingAndThen(
@@ -125,8 +114,23 @@ public class ThumbConsumer {
 
     public void batchInsertThumbs(List<Thumb> thumbs) {
         if (!thumbs.isEmpty()) {
-            // 分批次插入
             thumbService.saveBatch(thumbs, 500);
         }
+    }
+
+    private List<ThumbEvent> pollBatch() {
+        List<ThumbEvent> events = new ArrayList<>(MAX_BATCH_SIZE);
+        while (events.size() < MAX_BATCH_SIZE) {
+            ThumbEvent event = eventQueue.poll();
+            if (event == null) {
+                break;
+            }
+            events.add(event);
+        }
+        return events;
+    }
+
+    private void requeue(List<ThumbEvent> events) {
+        events.forEach(eventQueue::offer);
     }
 }

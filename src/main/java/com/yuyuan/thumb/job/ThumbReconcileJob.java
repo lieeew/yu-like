@@ -7,10 +7,10 @@ import com.yuyuan.thumb.model.entity.Thumb;
 import com.yuyuan.thumb.service.ThumbService;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.redis.core.Cursor;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.ScanOptions;
-import org.springframework.pulsar.core.PulsarTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -33,7 +33,7 @@ public class ThumbReconcileJob {
     private ThumbService thumbService;
 
     @Resource
-    private PulsarTemplate<ThumbEvent> pulsarTemplate;
+    private ApplicationEventPublisher eventPublisher;
 
     /**
      * 定时任务入口（每天凌晨2点执行）
@@ -75,16 +75,16 @@ public class ThumbReconcileJob {
     }
 
     /**
-     * 发送补偿事件到Pulsar
+     * 发送补偿事件到应用内事件总线
      */
     private void sendCompensationEvents(Long userId, Set<Long> blogIds) {
         blogIds.forEach(blogId -> {
             ThumbEvent thumbEvent = new ThumbEvent(userId, blogId, ThumbEvent.EventType.INCR, LocalDateTime.now());
-            pulsarTemplate.sendAsync("thumb-topic", thumbEvent)
-                    .exceptionally(ex -> {
-                        log.error("补偿事件发送失败: userId={}, blogId={}", userId, blogId, ex);
-                        return null;
-                    });
+            try {
+                eventPublisher.publishEvent(thumbEvent);
+            } catch (RuntimeException ex) {
+                log.error("补偿事件发布失败: userId={}, blogId={}", userId, blogId, ex);
+            }
         });
     }
 
